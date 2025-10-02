@@ -11,6 +11,14 @@
 import textwrap
 from PyQt5 import QtCore, QtGui, QtWidgets, QtMultimedia, QtMultimediaWidgets
 
+from PyQt5.QtWidgets import (
+    QWidget, QPushButton, QListWidget, QCheckBox, QSpinBox,
+    QComboBox, QLabel, QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox
+)
+from PyQt5.QtCore import Qt
+
+import logging
+
 
 # ---------------- Attribute Editor ---------------- #
 
@@ -47,12 +55,6 @@ class attributeEditorUi(object):
         self.buttonBox.accepted.connect(editAttributeDialog.accept)
         self.buttonBox.rejected.connect(editAttributeDialog.reject)
 
-
-from PyQt5.QtWidgets import (
-    QWidget, QPushButton, QListWidget, QCheckBox, QSpinBox,
-    QComboBox, QLabel, QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox
-)
-from PyQt5.QtCore import Qt
 
 class experimentWizardUi(object):
     def setupUi(self, MainWindow):
@@ -214,21 +216,130 @@ class entityAdderUi(object):
         self.buttonBox.rejected.connect(dialog.reject)
 
 # ---------------- Slideshow + Video Player ---------------- #
-
 class slideshowUi(object):
-    def setupUi(self, parent):
-        parent.showFullScreen()
-        self.disp = QtWidgets.QLabel("Initializing...", parent)
-        self.disp.setAlignment(QtCore.Qt.AlignCenter)
-        self.disp.setFont(QtGui.QFont('Arial', 60))
-        self.disp.setWordWrap(True)
-        self.disp.setCursor(QtCore.Qt.BlankCursor)
+    def __init__(self, stimuli=None, stimulus_duration=2000, interval_duration=0, background_color="Grey",
+                 parent=None):
+        """
+        Lightweight slideshow UI initializer.
+        Creates a single fullscreen QLabel used for showing stimuli and blank intervals.
 
-        self.layout = QtWidgets.QGridLayout(parent)
-        self.layout.addWidget(self.disp)
+        This function intentionally creates both `self.disp` (used by slideshow.update_image)
+        and `self.label` (older/alternative name) as aliases to the same QLabel so either
+        name works in other code paths.
+        """
+        # basic attrs (safe defaults)
+        self.parent = parent
+        self.stimuli = stimuli or []
+        self.stimulus_duration = int(stimulus_duration or 2000)
+        self.interval_duration = int(interval_duration or 0)
 
+        # background color -> QColor instance and css-friendly name
+        bg_colors = {
+            "Grey": QtGui.QColor("grey"),
+            "Black": QtGui.QColor("black"),
+            "White": QtGui.QColor("white")
+        }
+        self._bg_qcolor = bg_colors.get(background_color, QtGui.QColor("grey"))
+        self._bg_css = self._bg_qcolor.name()
+
+        # Create the QLabel that will display images or a blank screen
+        # Use the legacy name `disp` because update_image() expects it;
+        # create `label` as an alias for compatibility.
+        self.disp = QtWidgets.QLabel(parent)
+        # alias for other code paths
         self.label = self.disp
-        self.vp = VideoPlayer(parent)
+
+        # Visuals (match earlier style)
+        try:
+            self.disp.setAlignment(QtCore.Qt.AlignCenter)
+        except Exception:
+            pass
+        try:
+            self.disp.setFont(QtGui.QFont('Arial', 60))
+        except Exception:
+            pass
+        try:
+            self.disp.setWordWrap(True)
+        except Exception:
+            pass
+        try:
+            # hide the cursor while showing stimuli
+            self.disp.setCursor(QtCore.Qt.BlankCursor)
+        except Exception:
+            pass
+
+        # Ensure parent has a layout to which we can add the label
+        if parent is not None:
+            # if parent has no layout, create a simple one
+            if parent.layout() is None:
+                try:
+                    parent.setLayout(QtWidgets.QVBoxLayout())
+                except Exception:
+                    # fallback to grid layout if vbox fails for any reason
+                    try:
+                        parent.setLayout(QtWidgets.QGridLayout())
+                    except Exception:
+                        # last-resort: do not add to parent if it can't accept a layout
+                        pass
+            # add the label to the parent's layout if available
+            if parent.layout() is not None:
+                try:
+                    # set background style on the label so blank intervals show color
+                    self.disp.setStyleSheet(f"background-color: {self._bg_css};")
+                    parent.layout().addWidget(self.disp)
+                except Exception:
+                    # swallow layout-addition errors; UI will still function if added manually elsewhere
+                    pass
+            # attempt to show fullscreen on the parent if it's a top-level widget
+            try:
+                parent.showFullScreen()
+            except Exception:
+                # not fatal if parent can't be fullscreened here
+                pass
+        else:
+            # If no parent provided, ensure label has its own layout by making this object a widget
+            # (rare case; kept for compatibility)
+            try:
+                self.disp.setStyleSheet(f"background-color: {self._bg_css};")
+            except Exception:
+                pass
+
+        # Do NOT schedule/show stimuli here; leave control to the slideshow class
+        # (the slideshow class already calls update_image() to begin presentation).
+
+        # Debug/info (optional; safe to keep)
+        try:
+            # prefer logging if available
+            logging.getLogger(__name__).debug("slideshowUi initialized. stimuli=%d bg=%s",
+                                              len(self.stimuli), self._bg_css)
+        except Exception:
+            pass
+
+    def _show_stimulus(self):
+        if self.current_index >= len(self.stimuli):
+            print("INFO: Slideshow: reached end of images. Closing.")
+            self.parent.close()
+            return
+
+        image_path = self.stimuli[self.current_index]
+        print(f"DEBUG: Slideshow: showing {image_path} (index {self.current_index}/{len(self.stimuli)})")
+
+        pixmap = QtGui.QPixmap(image_path)
+        self.label.setPixmap(pixmap.scaled(self.label.size(), QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation))
+
+        # Schedule the blank interval after stimulus_duration
+        QtCore.QTimer.singleShot(self.stimulus_duration, self._show_interval)
+
+    def _show_interval(self):
+        print(f"DEBUG: Showing blank interval for {self.interval_duration} ms")
+
+        # Clear the label to show blank screen
+        self.label.clear()
+        self.label.setStyleSheet(f"background-color: {self.bg_color.name()};")
+
+        # Schedule next stimulus after interval_duration
+        self.current_index += 1
+        QtCore.QTimer.singleShot(self.interval_duration, self._show_stimulus)
 
 
 class VideoPlayer(QtMultimedia.QMediaPlayer):

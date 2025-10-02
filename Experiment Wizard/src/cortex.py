@@ -94,6 +94,21 @@ class CortexClient:
         # brief pause to allow connection handshake to start (non-blocking)
         time.sleep(0.15)
 
+    def wait_until_open(self, timeout=5.0):
+        """
+        Block until the WebSocket connection is open or timeout expires.
+        Returns True if open, False if not.
+        """
+        if not self.ws:
+            return False
+
+        start = time.time()
+        while time.time() - start < timeout:
+            if self.ws.sock and self.ws.sock.connected:
+                return True
+            time.sleep(0.05)
+        return False
+
     def close(self, wait=True, timeout=2.0):
         """Close websocket and stop thread."""
         self._stop_evt.set()
@@ -188,32 +203,144 @@ class CortexClient:
     def _on_message(self, ws, raw_message):
         """
         Called whenever any message is received.
-        If message has 'id' -> it's a response to a request. Set the waiting event.
-        Otherwise emit 'stream' and stream-specific events like 'pow'.
+
+        Behavior:
+        - If message has 'id' -> treat as response to a previous request: store response,
+          set the waiting event, and also try to extract 'cols' information from the response
+          (e.g. result.success[*]['cols'] or result['cols']) so subsequent pow list payloads
+          can be mapped to channel names.
+        - Otherwise treat as streaming data: emit 'stream' and also try to extract/normalize
+          'pow' payloads. If a pow payload is a list and we already have column names,
+          convert to dict(channel->value) before emitting 'pow'.
         """
         try:
             data = json.loads(raw_message)
         except Exception:
+            # Non-JSON raw data
             self.emit("raw", raw_message)
             return
 
-        # If response with id -> satisfy waiting event
+        # If this is a response (id present), satisfy waiting send_and_wait
         if isinstance(data, dict) and "id" in data and data["id"] is not None:
             mid = data["id"]
+            # store response for send_and_wait
             self._responses[mid] = data
             ev = self._resp_events.get(mid)
             if ev:
                 ev.set()
+            # Try to extract pow columns from response envelopes, e.g.:
+            #  - data['result']['success'][i]['cols']
+            #  - data['result']['cols']
+            #  - top-level data['cols']
+            try:
+                # top-level cols
+                if isinstance(data.get("cols"), list):
+                    self._pow_cols = data.get("cols")
+
+                # result-level
+                r = data.get("result")
+                if isinstance(r, dict):
+                    # result may contain 'cols' directly
+                    if isinstance(r.get("cols"), list):
+                        self._pow_cols = r.get("cols")
+                    # or a 'success' list with items that contain 'cols'
+                    success = r.get("success")
+                    if isinstance(success, (list, tuple)):
+                        for item in success:
+                            if isinstance(item, dict) and isinstance(item.get("cols"), list):
+                                self._pow_cols = item.get("cols")
+                                break
+            except Exception:
+                # non-fatal: don't let a parsing failure stop responses
+                pass
+
+            # emit response for any listeners
             self.emit("response", data)
             return
 
-        # Streaming data
+        # At this point, message is streaming data (no id), emit stream event first
         self.emit("stream", data)
 
-        if isinstance(data, dict):
-            # If pow key present, emit pow payload
-            if "pow" in data:
-                self.emit("pow", data["pow"])
-            # If 'sys' present we forward it too
-            if "sys" in data:
-                self.emit("sys", data["sys"])
+        # Normalize streaming shapes and emit specialized events
+        if not isinstance(data, dict):
+            # nothing more to do for non-dict streaming messages
+            return
+
+        # If message contains top-level 'cols' (some wrappers send that)
+        try:
+            if "cols" in data and isinstance(data["cols"], list):
+                self._pow_cols = data["cols"]
+        except Exception:
+            pass
+
+        # data may contain result envelope for streaming too (sometimes)
+        try:
+            if "result" in data and isinstance(data["result"], dict):
+                r = data["result"]
+                if isinstance(r.get("cols"), list):
+                    self._pow_cols = r.get("cols")
+                # also check success list in result (similar to subscription reply)
+                success = r.get("success")
+                if isinstance(success, (list, tuple)):
+                    for item in success:
+                        if isinstance(item, dict) and isinstance(item.get("cols"), list):
+                            self._pow_cols = item.get("cols")
+                            break
+        except Exception:
+            pass
+
+        # If there's a 'pow' key, normalize payload and emit 'pow'
+        if "pow" in data:
+            payload = data["pow"]
+            # If payload is a dict already, possibly contains 'cols'/'data' shape
+            if isinstance(payload, dict):
+                # handle {'cols': [...], 'data': [[...], ...]} style inside pow
+                if "cols" in payload and isinstance(payload.get("cols"), list) and "data" in payload:
+                    cols = payload.get("cols")
+                    rows = payload.get("data") or []
+                    if rows and isinstance(rows[0], (list, tuple)) and len(rows[0]) == len(cols):
+                        mapped = dict(zip(cols, rows[0]))
+                        self._pow_cols = cols  # learn cols
+                        self.emit("pow", mapped)
+                        return
+                # if 'pow' contains a dict of named channels, emit it
+                if all(not isinstance(v, (list, tuple, dict)) for v in payload.values()):
+                    # already normalized dict
+                    self.emit("pow", payload)
+                    return
+                # if it's nested like {'pow': [{'cols':..., 'data':[...]}, ...]}
+                if isinstance(payload, list) and payload:
+                    first = payload[0]
+                    if isinstance(first, dict) and "cols" in first:
+                        cols = first.get("cols")
+                        data_rows = first.get("data") or []
+                        if data_rows and isinstance(data_rows[0], (list, tuple)) and len(data_rows[0]) == len(cols):
+                            mapped = dict(zip(cols, data_rows[0]))
+                            self._pow_cols = cols
+                            self.emit("pow", mapped)
+                            return
+                # fallback: emit payload as-is
+                self.emit("pow", payload)
+                return
+
+            # If payload is a list of numeric values and we know cols -> map
+            if isinstance(payload, (list, tuple)) and hasattr(self, "_pow_cols") and self._pow_cols:
+                try:
+                    # sometimes payload is nested like [[...]]
+                    vals = payload[0] if (len(payload) == 1 and isinstance(payload[0], (list, tuple))) else payload
+                    if isinstance(vals, (list, tuple)) and len(vals) == len(self._pow_cols):
+                        mapped = dict(zip(self._pow_cols, vals))
+                        self.emit("pow", mapped)
+                        return
+                except Exception:
+                    pass
+
+            # Fallback: emit pow raw payload
+            self.emit("pow", payload)
+            return
+
+        # also forward sys messages if present
+        if "sys" in data:
+            self.emit("sys", data["sys"])
+
+

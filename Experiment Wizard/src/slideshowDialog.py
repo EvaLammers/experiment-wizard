@@ -43,14 +43,14 @@ class VideoPlayer(QtWidgets.QWidget):
             self.finished.emit()
             self.hide()
 
-class slideshow(QtWidgets.QDialog, slideshowUi):
+class slideshow(QtWidgets.QDialog):
     # keep these — used by entityAdder file dialog filter
     movietypes = "*.mp4 *.avi *.mov *.mkv"
     audiotypes = "*.mp3 *.wav *.ogg"
 
     def __init__(self, parent=None, settings=None, record_time=-1, app=None):
         # signature must accept parent kwarg as ExperimentWizard calls it that way
-        super(slideshow, self).__init__(parent)
+        super(slideshow, self).__init__(parent)  # initialize QDialog base
 
         # -------------------------
         # Load .env early (so Settings/Cortex credentials are available)
@@ -63,15 +63,8 @@ class slideshow(QtWidgets.QDialog, slideshowUi):
         else:
             logging.debug(".env not found via find_dotenv(); relying on environment variables.")
 
-        # -------------------------
-        # UI setup (old/new signatures)
-        # -------------------------
-        try:
-            # Most generated UIs want the instance as parent
-            self.setupUi(self)
-        except TypeError:
-            # fallback for older forms
-            self.setupUi()
+        self.client_id = os.getenv("CORTEX_CLIENT_ID")
+        self.client_secret = os.getenv("CORTEX_CLIENT_SECRET")
 
         # -------------------------
         # Basic attributes
@@ -81,13 +74,13 @@ class slideshow(QtWidgets.QDialog, slideshowUi):
         self.record_time = record_time
         self.app = app
 
-        self.images = []           # [{'path':..., 'name':..., 'attributes': [...]}, ...]
+        self.images = []  # [{'path':..., 'name':..., 'attributes': [...]}, ...]
         self.atImage = 0
         self.response = 'None'
         self.responsetime = 0
         self.displaytime = time.perf_counter()
-        self.alldata = []          # per-stimulus metadata
-        self.eeg_data = []         # collected EEG samples: dicts with 'time','sample','stimulus_index'
+        self.alldata = []  # per-stimulus metadata
+        self.eeg_data = []  # collected EEG samples: dicts with 'time','sample','stimulus_index'
         self.movieSegment = 0
         self.movieSamples = 0
 
@@ -97,12 +90,12 @@ class slideshow(QtWidgets.QDialog, slideshowUi):
         self.movieSegmentTimer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.update_image)
 
+        self._pow_cols = None  # will hold list of channel names when we learn them
+
         self.vp = VideoPlayer(self)
-        # keep same callback name used earlier
         try:
             self.vp.finished.connect(self.on_video_finished)
         except Exception:
-            # if video player uses a different signal, ignore for now
             pass
 
         # resolution
@@ -112,7 +105,7 @@ class slideshow(QtWidgets.QDialog, slideshowUi):
             self.resolution = QtWidgets.QApplication.primaryScreen().availableGeometry()
 
         # -------------------------
-        # Output directory per run (keeps recordings organized)
+        # Output directory per run
         # -------------------------
         run_stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         base_recordings = os.path.join(os.getcwd(), "recordings")
@@ -123,21 +116,71 @@ class slideshow(QtWidgets.QDialog, slideshowUi):
         # -------------------------
         # Cortex state placeholders
         # -------------------------
-        self.client = None         # actual CortexClient instance
+        self.client = CortexClient(url="wss://localhost:6868", ssl_verify=False)
         self.cortex_token = None
         self.session_id = None
         self.headset_id = None
         self._listener_thread = None
         self._listener_stop = threading.Event()
-        self._using_event_callback = False  # if client supports client.on('pow', callback)
+        self._using_event_callback = False
 
         # -------------------------
-        # Load stimuli (fixes missing method error)
+        # Load stimuli
         # -------------------------
         self.load_stimuli()
 
         # -------------------------
-        # Cortex authentication & listener start
+        # Compute durations from settings/UI (so we pass correct values into UI init)
+        # -------------------------
+        stimulus_duration = 2000
+        interval_duration = 0
+        background_color = "Grey"
+        try:
+            if self.settings and hasattr(self.settings, "millisPerImg") and self.settings.millisPerImg:
+                stimulus_duration = int(self.settings.millisPerImg)
+            elif self.parent and hasattr(self.parent, "ui") and hasattr(self.parent.ui, "durationSpinbox"):
+                stimulus_duration = int(self.parent.ui.durationSpinbox.value() * 1000)
+        except Exception:
+            stimulus_duration = 2000
+
+        try:
+            if self.parent and hasattr(self.parent, "ui") and hasattr(self.parent.ui, "intervalSpinbox"):
+                interval_duration = int(self.parent.ui.intervalSpinbox.value() * 1000)
+        except Exception:
+            interval_duration = 0
+
+        try:
+            if self.parent and hasattr(self.parent, "ui") and hasattr(self.parent.ui, "backgroundColorComboBox"):
+                background_color = str(self.parent.ui.backgroundColorComboBox.currentText())
+        except Exception:
+            background_color = "Grey"
+
+        # -------------------------
+        # Initialize slideshowUi now (creates self.disp / self.label etc.)
+        # Important: call explicitly because slideshowUi is a plain object-class __init__
+        # -------------------------
+        try:
+            # prepare simple list of image paths (slideshowUi accepts stimuli arg)
+            image_paths = [img["path"] for img in self.images]
+        except Exception:
+            image_paths = []
+
+        try:
+            # This explicit call is safe with your current gui.py slideshowUi(object) definition.
+            slideshowUi.__init__(
+                self,
+                stimuli=image_paths,
+                stimulus_duration=stimulus_duration,
+                interval_duration=interval_duration,
+                background_color=background_color,
+                parent=self
+            )
+        except Exception as e:
+            logging.exception("Failed to initialize slideshow UI: %s", e)
+            # continue — update_image() has defensive code and will handle missing disp if necessary
+
+        # -------------------------
+        # Cortex authentication
         # -------------------------
         try:
             ok = self.authenticate_cortex()
@@ -151,37 +194,45 @@ class slideshow(QtWidgets.QDialog, slideshowUi):
 
         logging.info("Slideshow initialized. Valid images: %d", len(self.images))
 
-        # If no images, show friendly message; otherwise start slideshow (with optional countdown)
+        # -------------------------
+        # Interval settings (these remain the attributes used by update_image)
+        # -------------------------
+        try:
+            self.interval_ms = int(stimulus_duration)
+            self.interval_gap_ms = int(interval_duration)
+        except Exception:
+            self.interval_ms = 2000
+            self.interval_gap_ms = 0
+
+        logging.info("Starting slideshow with interval %d ms, gap %d ms",
+                     self.interval_ms, self.interval_gap_ms)
+
+        # optional countdown
+        try:
+            countdown_seconds = int(getattr(self.settings, "countdownFrom", 0))
+            if countdown_seconds > 0:
+                self.countdown(countdown_seconds)
+        except Exception:
+            pass
+
+        # start immediate first image, then timer
         if not self.images:
             logging.warning("No valid images to show.")
             try:
-                self.disp.setText("No stimuli found.")
+                # prefer the 'disp' attribute created by slideshowUi; fallback-safe via getattr
+                disp_widget = getattr(self, "disp", None) or getattr(self, "label", None)
+                if disp_widget is not None:
+                    disp_widget.setText("No stimuli found.")
             except Exception:
                 pass
         else:
-            # interval: try settings.millisPerImg (ms) else UI durationSpinbox (seconds)
-            try:
-                if self.settings and hasattr(self.settings, "millisPerImg"):
-                    interval_ms = int(self.settings.millisPerImg)
-                else:
-                    interval_ms = int(self.parent.ui.durationSpinbox.value() * 1000)
-            except Exception:
-                interval_ms = 2000
-            logging.info("Starting slideshow with interval %d ms", interval_ms)
-
-            # optional countdown
-            try:
-                countdown_seconds = int(getattr(self.settings, "countdownFrom", 0))
-                if countdown_seconds > 0:
-                    self.countdown(countdown_seconds)
-            except Exception:
-                pass
-
-            # start immediate first image, then timer
             self.atImage = 0
-            self.update_image()
-            self.timer.start(interval_ms)
-
+            # call update_image() to begin the sequence
+            try:
+                self.update_image()
+            except Exception:
+                # if update_image fails because disp missing, try scheduling it after a short delay
+                QtCore.QTimer.singleShot(0, self.update_image)
 
     # -------------------------
     # load_stimuli: populate self.images from self.settings.stimuli
@@ -203,533 +254,652 @@ class slideshow(QtWidgets.QDialog, slideshowUi):
     # -------------------------
     # Authentication flow in its own function
     # -------------------------
-    def authenticate_cortex(self, timeout=8.0):
+    def authenticate_cortex(self, timeout=10.0):
         """
-        Authenticate with Cortex and (if successful) start a listener for pow stream.
-        Returns True if the setup succeeded (and a listener started), False otherwise.
-        This is defensive: it handles different CortexClient wrapper styles.
+        Authenticate with the Cortex API, ensuring the websocket is open before sending requests.
         """
-        # Resolve credentials: Settings -> .env -> os.environ
-        client_id = None
-        client_secret = None
-        license_id = None
+        import logging, time
+
+        log = logging.getLogger(__name__)
 
         try:
-            if self.settings:
-                client_id = getattr(self.settings, "CORTEX_CLIENT_ID", None)
-                client_secret = getattr(self.settings, "CORTEX_CLIENT_SECRET", None)
-                license_id = getattr(self.settings, "LICENSE_ID", None)
-        except Exception:
-            pass
+            self.client.open()
+            log.info("Websocket connecting...")
 
-        # fallback to environment
-        if not client_id:
-            client_id = os.environ.get("CORTEX_CLIENT_ID") or os.environ.get("CLIENT_ID") or os.environ.get("CLIENTID")
-        if not client_secret:
-            client_secret = os.environ.get("CORTEX_CLIENT_SECRET") or os.environ.get("CLIENT_SECRET") or os.environ.get("CLIENTSECRET")
-        if not license_id:
-            license_id = os.environ.get("LICENSE_ID")
+            # --- ensure socket is open ---
+            if not self.client.wait_until_open(timeout=timeout):
+                raise RuntimeError("WebSocket did not open within timeout")
 
-        logging.debug("Resolved Cortex credentials: id=%s secret=%s", bool(client_id), bool(client_secret))
+            log.info("Websocket connected")
 
-        if not client_id or not client_secret:
-            logging.warning("Missing Cortex credentials; skipping CortexClient creation.")
+            # --- request access ---
+            resp = self.client.request_access(self.client_id, self.client_secret, timeout=timeout)
+            if not resp or "result" not in resp:
+                raise RuntimeError(f"Request access failed: {resp}")
+            log.debug("Cortex request_access response: %s", resp)
+
+            # --- authorize ---
+            resp = self.client.authorize(self.client_id, self.client_secret, timeout=timeout)
+            if not resp or "result" not in resp:
+                raise RuntimeError(f"Authorize failed: {resp}")
+            self.cortex_token = resp["result"]["cortexToken"]
+            log.debug("Cortex authorize response: %s", resp)
+
+            # --- query and connect headset ---
+            resp = self.client.query_headsets(timeout=timeout)
+            headsets = resp.get("result", [])
+            if not headsets:
+                raise RuntimeError("No headsets found. Ensure your Emotiv device is connected.")
+            headset_id = headsets[0]["id"]
+            log.info("Found headset: %s", headset_id)
+
+            resp = self.client.connect_headset(headset_id, timeout=timeout)
+            log.debug("Connect headset response: %s", resp)
+
+            # --- create session ---
+            resp = self.client.create_session(self.cortex_token, headset_id, timeout=timeout)
+            if not resp or "result" not in resp:
+                raise RuntimeError(f"Create session failed: {resp}")
+            self.session_id = resp["result"]["id"]
+            log.info("Created Cortex session: %s", self.session_id)
+
+            # --- subscribe to pow ---
+            resp = self.client.subscribe(self.cortex_token, self.session_id, ["pow"], timeout=timeout)
+            log.info("Subscribed to pow stream: %s", resp)
+
+            # register pow handler if not already done
+            self.client.on("pow", self._on_pow_event)
+            log.info("Registered pow event callback")
+
+            return True
+
+        except Exception as e:
+            log.error("Cortex authentication failed or skipped; EEG will not be recorded.", exc_info=True)
             return False
-
-        # Create client instance (try common constructor signatures)
-        try:
-            try:
-                # Many examples use ssl_verify / ca_certs args
-                self.client = CortexClient(ssl_verify=False, ca_certs=None)
-            except TypeError:
-                # try without those args
-                self.client = CortexClient()
-            logging.debug("CortexClient instance created.")
-        except Exception as e:
-            logging.exception("Failed to instantiate CortexClient: %s", e)
-            self.client = None
-            return False
-
-        # Open web socket / connection
-        try:
-            if hasattr(self.client, "open"):
-                logging.debug("Opening Cortex WebSocket connection...")
-                self.client.open()
-                # give it a short moment for the socket to establish
-                time.sleep(0.15)
-            else:
-                logging.debug("CortexClient has no open() method; continuing (wrapper may auto-open).")
-        except Exception as e:
-            logging.exception("Failed while opening Cortex connection: %s", e)
-            return False
-
-        # Next: request access and authorize (wrapper might be synchronous)
-        try:
-            # request_access -> authorize -> get cortex_token
-            cortex_token = None
-
-            if hasattr(self.client, "request_access"):
-                logging.debug("Requesting access...")
-                try:
-                    resp = self.client.request_access(client_id, client_secret, timeout=timeout)
-                    logging.debug("request_access response: %s", resp)
-                except TypeError:
-                    resp = self.client.request_access(client_id, client_secret)
-                # some wrappers return dict, some None; we don't rely on resp beyond logging
-
-            # authorize
-            if hasattr(self.client, "authorize"):
-                logging.debug("Authorizing...")
-                try:
-                    auth_resp = self.client.authorize(client_id, client_secret, license_id=license_id, debit=1, timeout=timeout)
-                except TypeError:
-                    auth_resp = self.client.authorize(client_id, client_secret)
-                logging.debug("authorize response: %s", auth_resp)
-
-                # extract cortex_token if possible
-                if isinstance(auth_resp, dict) and "result" in auth_resp:
-                    cortex_token = auth_resp["result"].get("cortexToken") or auth_resp["result"].get("token")
-                elif isinstance(auth_resp, dict) and "cortexToken" in auth_resp:
-                    cortex_token = auth_resp.get("cortexToken")
-                # else some wrappers might return a string token directly:
-                if not cortex_token and isinstance(auth_resp, str):
-                    cortex_token = auth_resp
-
-            # fallback: some wrappers return token from request_access; check resp
-            if not cortex_token:
-                if isinstance(resp, dict) and "result" in resp:
-                    cortex_token = resp["result"].get("cortexToken")
-
-            if not cortex_token:
-                logging.warning("No cortex_token obtained from authorize(). Some wrappers may not return it; proceeding but later API calls may fail.")
-            else:
-                self.cortex_token = cortex_token
-                logging.info("Cortex authorized. Token acquired.")
-
-        except Exception as e:
-            logging.exception("Cortex request_access/authorize failed: %s", e)
-            # continue; we might still be able to query headsets with alternate flows
-            return False
-
-        # Query headsets and create session
-        try:
-            headset_id = None
-            if hasattr(self.client, "query_headsets"):
-                logging.debug("Querying headsets...")
-                try:
-                    q_resp = self.client.query_headsets(timeout=5.0)
-                except TypeError:
-                    q_resp = self.client.query_headsets()
-                logging.debug("query_headsets response: %s", q_resp)
-                # try to extract headset id
-                if isinstance(q_resp, dict) and "result" in q_resp and q_resp["result"]:
-                    headsets = q_resp["result"]
-                    headset_id = headsets[0].get("id") if isinstance(headsets[0], dict) else headsets[0]
-                elif isinstance(q_resp, list) and q_resp:
-                    # some wrappers return list of dicts directly
-                    first = q_resp[0]
-                    if isinstance(first, dict):
-                        headset_id = first.get("id")
-                    else:
-                        headset_id = first
-            else:
-                logging.debug("Cortex client has no query_headsets() method.")
-
-            if not headset_id:
-                logging.warning("No headset id found from query_headsets(); continuing but streaming may fail.")
-            else:
-                self.headset_id = headset_id
-                logging.info("Using headset: %s", headset_id)
-
-            # create/open session
-            if hasattr(self.client, "create_session"):
-                logging.debug("Creating session...")
-                try:
-                    sess_resp = self.client.create_session(self.cortex_token, headset_id, status="open", timeout=5.0)
-                except TypeError:
-                    sess_resp = self.client.create_session(self.cortex_token, headset_id, status="open")
-                logging.debug("create_session response: %s", sess_resp)
-                if isinstance(sess_resp, dict) and "result" in sess_resp:
-                    self.session_id = sess_resp["result"].get("id") or sess_resp["result"]
-                elif isinstance(sess_resp, str):
-                    self.session_id = sess_resp
-                elif isinstance(sess_resp, dict) and "id" in sess_resp:
-                    self.session_id = sess_resp.get("id")
-                logging.info("Cortex session created: %s", self.session_id)
-            else:
-                logging.debug("Cortex client has no create_session() method; session_id remains None.")
-
-        except Exception as e:
-            logging.exception("Failed during query_headsets/create_session: %s", e)
-            # still continue to subscribe attempt; but indicate failure
-            # don't return immediately because some wrappers have alternative flows
-
-        # Subscribe to streams (prefer pow)
-        try:
-            subscribed = False
-            if hasattr(self.client, "subscribe"):
-                logging.debug("Attempting subscribe(...)")
-                try:
-                    sub_resp = self.client.subscribe(self.cortex_token, self.session_id, ["pow"], timeout=5.0)
-                except TypeError:
-                    sub_resp = self.client.subscribe(self.cortex_token, self.session_id, ["pow"])
-                logging.debug("subscribe response: %s", sub_resp)
-                subscribed = True
-            elif hasattr(self.client, "sub_request"):
-                logging.debug("Attempting sub_request(['pow'])")
-                try:
-                    self.client.sub_request(["pow"])
-                except Exception as e:
-                    logging.debug("sub_request raised: %s", e)
-                subscribed = True
-            else:
-                logging.debug("No subscribe/sub_request method available on Cortex client wrapper.")
-            if subscribed:
-                logging.info("Subscribed to pow stream (if the API supports it).")
-        except Exception as e:
-            logging.exception("Error while trying to subscribe to pow: %s", e)
-
-        # Register callback if client supports events, else start a polling listener thread
-        try:
-            if hasattr(self.client, "on"):
-                # register event callback for 'pow' (many wrappers emit 'pow' event)
-                try:
-                    self.client.on("pow", self._on_pow_event)
-                    self._using_event_callback = True
-                    logging.info("Registered event callback for 'pow' on Cortex client.")
-                    # don't start polling thread in this case
-                except Exception as e:
-                    logging.debug("client.on('pow') registration failed: %s", e)
-                    self._using_event_callback = False
-
-            if not self._using_event_callback:
-                # Start a listener thread that polls get_data() if available
-                if hasattr(self.client, "get_data") or hasattr(self.client, "recv") or hasattr(self.client, "get"):
-                    self._listener_stop.clear()
-                    self._listener_thread = threading.Thread(target=self.cortex_listener_loop, daemon=True)
-                    self._listener_thread.start()
-                    logging.info("Cortex listener thread started.")
-                else:
-                    logging.warning("Cortex wrapper has no event or polling API that we recognize; incoming pow may not be captured.")
-        except Exception as e:
-            logging.exception("Failed to register pow callback or start listener thread: %s", e)
-
-        return True
-
 
     # -------------------------
     # Event-based handler if client supports .on('pow', callback)
     # -------------------------
     def _on_pow_event(self, payload):
-        """Callback for wrappers that emit 'pow' payloads via event callbacks."""
+        """
+        Event callback for Cortex client 'pow' events.
+        Append normalized sample or raw payload to self.eeg_data and log arrivals.
+        """
         try:
             ts = time.time()
-            # payload format varies; store raw for now
-            self.eeg_data.append({"time": ts, "sample": payload, "stimulus_index": None})
-            logging.debug("Pow event appended (time=%f) keys=%s", ts, getattr(payload, "keys", lambda: None)())
+            sample = payload
+
+            # --- small defensive normalization similar to before ---
+            if isinstance(sample, dict):
+                # unwrap common wrappers
+                if 'cols' in sample and 'data' in sample and isinstance(sample['data'], (list, tuple)):
+                    cols = sample.get('cols') or []
+                    row = sample['data'][0] if sample['data'] else []
+                    if isinstance(row, (list, tuple)) and len(row) == len(cols):
+                        sample = dict(zip(cols, row))
+                if 'pow' in sample and isinstance(sample['pow'], dict):
+                    sample = sample['pow']
+
+            if isinstance(sample, (list, tuple)) and getattr(self, "_pow_cols", None):
+                if len(sample) == len(self._pow_cols):
+                    sample = dict(zip(self._pow_cols, sample))
+                elif len(sample) == 1 and isinstance(sample[0], (list, tuple)) and len(sample[0]) == len(
+                        self._pow_cols):
+                    sample = dict(zip(self._pow_cols, sample[0]))
+
+            if not isinstance(sample, dict):
+                raw = repr(sample)
+                self.eeg_data.append({"time": ts, "sample": raw, "stimulus_index": None})
+                kind = "raw"
+            else:
+                self.eeg_data.append({"time": ts, "sample": sample, "stimulus_index": None})
+                kind = "dict"
+
+            # Increment event counter for diagnostics
+            if not hasattr(self, "_pow_received_count"):
+                self._pow_received_count = 0
+            self._pow_received_count += 1
+
+            # Log concise diagnostic: count, kind, keys (if dict)
+            keys = list(sample.keys()) if isinstance(sample, dict) else None
+            logging.debug("Pow event #%d received (kind=%s) keys=%s", self._pow_received_count, kind,
+                          keys if keys is not None else "<raw>")
+
         except Exception as e:
             logging.exception("Error in _on_pow_event: %s", e)
 
+    def normalize_sample(self, sample, cols=None):
+        """
+        Try to coerce `sample` into a dict mapping channel -> value.
+        If `cols` (list of channel names) is provided and sample is a list/tuple,
+        use that mapping.
+
+        Returns (norm_dict_or_None, raw_str_or_None)
+        - norm_dict_or_None: dict(channel->value) when possible
+        - raw_str_or_None: string representation when not parseable
+        """
+        try:
+            # If we already have columns and a plain list/tuple of values -> map
+            if cols and isinstance(sample, (list, tuple)):
+                if len(sample) == len(cols):
+                    return dict(zip(cols, sample)), None
+                # sometimes sample is nested like [[...]]
+                if len(sample) == 1 and isinstance(sample[0], (list, tuple)) and len(sample[0]) == len(cols):
+                    return dict(zip(cols, sample[0])), None
+
+            # If sample is dict and includes cols/data
+            if isinstance(sample, dict):
+                # common shape: {'cols': [...], 'data': [[...], ...]}
+                if 'cols' in sample and 'data' in sample:
+                    cols_local = sample.get('cols') or cols
+                    data = sample.get('data')
+                    if isinstance(data, (list, tuple)) and len(data) >= 1:
+                        row0 = data[0]
+                        if cols_local and isinstance(row0, (list, tuple)) and len(row0) == len(cols_local):
+                            return dict(zip(cols_local, row0)), None
+                # shape: {'pow': {...}} or {'pow': [{'cols':..., 'data':[...]}, ...]}
+                if 'pow' in sample:
+                    p = sample['pow']
+                    # if pow is list-of-objects, try first
+                    if isinstance(p, list) and p:
+                        return self.normalize_sample(p[0], cols=cols)
+                    if isinstance(p, dict):
+                        return self.normalize_sample(p, cols=cols)
+                # If already dict of scalars -> accept
+                if all(not isinstance(v, (dict, list, tuple)) for v in sample.values()):
+                    return sample, None
+
+                # If dict values are lists-of-scalars of correct length -> try flatten
+                maybe = {}
+                for k, v in sample.items():
+                    if isinstance(v, (list, tuple)) and len(v) == 1:
+                        maybe[k] = v[0]
+                    else:
+                        maybe[k] = v
+                if all(not isinstance(v, (dict, list, tuple)) for v in maybe.values()):
+                    return maybe, None
+
+            # If sample is a list-of-dicts or list-of-pairs -> merge
+            if isinstance(sample, (list, tuple)):
+                if all(isinstance(x, dict) for x in sample):
+                    merged = {}
+                    for x in sample:
+                        merged.update(x)
+                    if all(not isinstance(v, (list, tuple, dict)) for v in merged.values()):
+                        return merged, None
+                if all(isinstance(x, (list, tuple)) and len(x) == 2 for x in sample):
+                    # [('AF3', 0.12), ...]
+                    return {str(k): v for k, v in sample}, None
+
+            # Otherwise fallback to raw string
+            return None, repr(sample)
+
+        except Exception:
+            try:
+                return None, repr(sample)
+            except Exception:
+                return None, "<unprintable sample>"
 
     # -------------------------
     # Polling listener (fallback)
     # -------------------------
     def cortex_listener_loop(self):
         """
-        Polling listener for wrappers that provide get_data()/recv/get() etc.
-        It never raises exceptions to the UI thread; it runs as a daemon thread.
+        Polling fallback: if client does not support .on callbacks, try polling get_data/recv/receive.
+        This will attempt to extract pow samples, map them to dicts where possible,
+        and append the same shape as the event handler: {'time','sample', 'stimulus_index'}.
         """
-        logging.info("Cortex listener thread started.")
-        if not self.client:
-            logging.warning("No Cortex client present in cortex_listener_loop(); exiting thread.")
+        logging.info("Cortex polling listener thread started.")
+        if not getattr(self, "client", None) and not getattr(self, "cortex", None):
+            logging.warning("No Cortex client available for polling; exiting listener.")
             return
 
-        try:
-            # If wrapper requires an open() call for continuous reading, ensure socket opened
-            if hasattr(self.client, "open"):
-                try:
-                    self.client.open()
-                except Exception:
-                    pass
+        client = getattr(self, "client", None) or getattr(self, "cortex", None)
+        sample_count = 0
 
-            while not self._listener_stop.is_set():
+        try:
+            while not getattr(self, "_listener_stop", threading.Event()).is_set():
+                data = None
                 try:
-                    data = None
-                    # Prefer get_data with timeout if available
-                    if hasattr(self.client, "get_data"):
+                    if hasattr(client, "get_data"):
+                        # some wrappers accept timeout; try both
                         try:
-                            data = self.client.get_data(timeout=0.1)
+                            data = client.get_data(timeout=0.1)
                         except TypeError:
-                            data = self.client.get_data()
-                    elif hasattr(self.client, "recv"):
-                        # some websockets expose a recv() that returns messages
+                            data = client.get_data()
+                    elif hasattr(client, "recv"):
                         try:
-                            data = self.client.recv(timeout=0.1)
+                            data = client.recv(timeout=0.1)
                         except TypeError:
-                            data = self.client.recv()
-                    elif hasattr(self.client, "get"):
+                            data = client.recv()
+                    elif hasattr(client, "receive"):
                         try:
-                            data = self.client.get(timeout=0.1)
+                            data = client.receive(timeout=0.1)
                         except TypeError:
-                            data = self.client.get()
+                            data = client.receive()
                     else:
-                        # nothing we can poll, sleep and continue
                         time.sleep(0.1)
                         continue
+                except Exception as e_poll:
+                    # occasional timeouts or non-fatal errors
+                    logging.debug("polling read error (nonfatal): %s", e_poll)
+                    time.sleep(0.01)
+                    continue
 
-                    if not data:
+                if not data:
+                    continue
+
+                # unwrap singletons
+                if isinstance(data, (list, tuple)) and len(data) == 1:
+                    data = data[0]
+
+                ts = time.time()
+
+                try:
+                    # If wrapper gives a normalized pow dict already:
+                    if isinstance(data, dict) and 'pow' in data and isinstance(data['pow'], dict):
+                        sample = data['pow']
+                        self.eeg_data.append({'time': ts, 'sample': sample, 'stimulus_index': None})
+                        sample_count += 1
+                        logging.debug("Pow sample (dict) appended (time=%f) keys=%s", ts, list(sample.keys()))
                         continue
 
-                    # Try to normalize different wrapper payloads
-                    ts = time.time()
-                    sample = None
-                    # Common wrapper format: {'pow': {...}} or [{'pow': {...}, 'sid':..., ...}, ...]
-                    if isinstance(data, dict) and "pow" in data:
-                        sample = data["pow"]
-                    elif isinstance(data, list):
-                        # sometimes get_data returns a list of events; find first pow-containing element
-                        found = None
-                        for item in data:
-                            if isinstance(item, dict) and "pow" in item:
-                                found = item["pow"]
-                                break
-                        if found is not None:
-                            sample = found
-                        else:
-                            # as a final fallback, append raw list
-                            sample = data
-                    else:
-                        # direct sample
-                        sample = data
+                    # If wrapper returns {'cols':..., 'data': [[...]]}
+                    if isinstance(data, dict) and 'cols' in data and 'data' in data:
+                        cols = data.get('cols') or []
+                        rows = data.get('data') or []
+                        if rows and isinstance(rows[0], (list, tuple)) and len(rows[0]) == len(cols):
+                            row0 = rows[0]
+                            sample = dict(zip(cols, row0))
+                            # learn cols
+                            self._pow_cols = cols
+                            self.eeg_data.append({'time': ts, 'sample': sample, 'stimulus_index': None})
+                            sample_count += 1
+                            logging.debug("Pow sample (from cols/data) appended (time=%f) keys=%s", ts,
+                                          list(sample.keys()))
+                            continue
 
-                    # save whatever sample we have (so you can inspect later)
-                    self.eeg_data.append({"time": ts, "sample": sample, "stimulus_index": None})
-                    logging.debug("EEG sample appended (time=%f) sample_type=%s", ts, type(sample).__name__)
+                    # If data is list of numeric values and we know cols
+                    if isinstance(data, (list, tuple)) and getattr(self, "_pow_cols", None):
+                        if len(data) == len(self._pow_cols):
+                            sample = dict(zip(self._pow_cols, data))
+                            self.eeg_data.append({'time': ts, 'sample': sample, 'stimulus_index': None})
+                            sample_count += 1
+                            logging.debug("Pow sample (mapped from list) appended (time=%f) keys=%s", ts,
+                                          list(sample.keys()))
+                            continue
+                        if len(data) == 1 and isinstance(data[0], (list, tuple)) and len(data[0]) == len(
+                                self._pow_cols):
+                            sample = dict(zip(self._pow_cols, data[0]))
+                            self.eeg_data.append({'time': ts, 'sample': sample, 'stimulus_index': None})
+                            sample_count += 1
+                            logging.debug("Pow sample (mapped nested list) appended (time=%f) keys=%s", ts,
+                                          list(sample.keys()))
+                            continue
 
-                except Exception as inner_e:
-                    # Keep running: log and sleep briefly
-                    logging.exception("Error while reading Cortex data: %s", inner_e)
-                    time.sleep(0.05)
+                    # Fallback: append as raw repr
+                    self.eeg_data.append({'time': ts, 'sample': repr(data), 'stimulus_index': None})
+                    sample_count += 1
+                    logging.debug("Pow sample appended as raw (time=%f)", ts)
+
+                except Exception as e_proc:
+                    logging.exception("Error processing polled pow sample: %s", e_proc)
+                    # best-effort raw append
+                    try:
+                        self.eeg_data.append({'time': ts, 'sample': repr(data), 'stimulus_index': None})
+                    except Exception:
+                        pass
+
         except Exception as e:
-            logging.exception("Cortex listener exiting with error: %s", e)
-        finally:
-            logging.info("Cortex listener thread terminating.")
+            logging.exception("Cortex polling listener error: %s", e)
 
+        logging.info("Cortex polling listener exiting (samples=%d)", sample_count)
+
+    def _compute_interval_ms(self):
+        """
+        Compute inter-stimulus interval (ms).
+        Priority:
+         1) self.settings.millisPerImg (if present)
+         2) parent.ui.durationSpinbox (seconds) * 1000
+         3) fallback to 2000 ms
+        Also respects 'untilSpacePressed' setting: if that is True we return None.
+        """
+        try:
+            # if user requested 'until space', then no auto-advance
+            if getattr(self.settings, "untilSpacePressed", False) or getattr(self.settings, "lastUntilSpace", False):
+                logging.debug("untilSpacePressed set; slideshow will not auto-advance.")
+                return None
+        except Exception:
+            pass
+
+        # prefer explicit millisPerImg (ms)
+        try:
+            if self.settings and hasattr(self.settings, "millisPerImg") and self.settings.millisPerImg:
+                return int(self.settings.millisPerImg)
+        except Exception:
+            pass
+
+        # fallback to UI spinbox seconds
+        try:
+            if self.parent and hasattr(self.parent, "ui") and hasattr(self.parent.ui, "durationSpinbox"):
+                sec = float(self.parent.ui.durationSpinbox.value())
+                return int(sec * 1000)
+        except Exception:
+            pass
+
+        # last fallback
+        return 2000
 
     # -------------------------
     # update_image (unchanged logic plus debug logging)
     # -------------------------
     def update_image(self):
-        """Show next stimulus image, record metadata, and mark EEG association."""
-        if self.atImage >= len(self.images):
-            logging.info("Slideshow: reached end of images. Closing.")
-            self.quitApp()
-            return
-
-        image = self.images[self.atImage]
-        filepath = image["path"]
-        logging.debug("Slideshow: showing %s (index %d/%d)", filepath, self.atImage, len(self.images))
-
-        # Display the stimulus
+        """Show next stimulus image (or video), record metadata, and mark EEG association."""
         try:
-            if filepath.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".gif")):
-                pixmap = QtGui.QPixmap(filepath)
-                if pixmap.isNull():
-                    logging.error("QPixmap failed to load image (isNull): %s", filepath)
-                    self.disp.setText("Failed to load image:\n" + os.path.basename(filepath))
-                else:
-                    scaled = pixmap.scaled(self.resolution.size(), QtCore.Qt.KeepAspectRatio)
-                    self.disp.setPixmap(scaled)
-                    self.displaytime = time.perf_counter()
-            elif filepath.lower().endswith((".mp4", ".avi", ".mov", ".mkv")):
-                logging.debug("Slideshow: sending file to VideoPlayer: %s", filepath)
-                self.vp.play(filepath)
-            else:
-                logging.warning("Unsupported file type for slideshow: %s", filepath)
-                self.disp.setText("Unsupported file:\n" + os.path.basename(filepath))
-        except Exception as e:
-            logging.exception("Error while displaying stimulus: %s", e)
+            if self.atImage >= len(self.images):
+                logging.info("Slideshow: reached end of images. Closing.")
+                # stop any timers and quit
+                try:
+                    self.timer.stop()
+                except Exception:
+                    pass
+                # Use quitApp to save EEG/metadata
+                try:
+                    self.quitApp()
+                except Exception:
+                    try:
+                        self.close()
+                    except Exception:
+                        pass
+                return
+
+            image = self.images[self.atImage]
+            filepath = image["path"]
+            logging.debug("Slideshow: showing %s (index %d/%d)", filepath, self.atImage, len(self.images))
+
+            # Display the stimulus (image or video)
             try:
-                self.disp.setText("Error showing stimulus")
+                if filepath.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".gif")):
+                    pixmap = QtGui.QPixmap(filepath)
+                    if pixmap.isNull():
+                        logging.error("QPixmap failed to load image (isNull): %s", filepath)
+                        # fallback message
+                        disp_widget = getattr(self, "disp", None) or getattr(self, "label", None)
+                        if disp_widget is not None:
+                            disp_widget.setText("Failed to load image:\n" + os.path.basename(filepath))
+                    else:
+                        scaled = pixmap.scaled(self.resolution.size(), QtCore.Qt.KeepAspectRatio)
+                        disp_widget = getattr(self, "disp", None) or getattr(self, "label", None)
+                        if disp_widget is not None:
+                            disp_widget.setPixmap(scaled)
+                        self.displaytime = time.perf_counter()
+                elif filepath.lower().endswith((".mp4", ".avi", ".mov", ".mkv")):
+                    logging.debug("Slideshow: sending file to VideoPlayer: %s", filepath)
+                    try:
+                        self.vp.play(filepath)
+                    except Exception:
+                        logging.exception("VideoPlayer.play failed for %s", filepath)
+                else:
+                    logging.warning("Unsupported file type for slideshow: %s", filepath)
+                    disp_widget = getattr(self, "disp", None) or getattr(self, "label", None)
+                    if disp_widget is not None:
+                        disp_widget.setText("Unsupported file:\n" + os.path.basename(filepath))
+            except Exception as e:
+                logging.exception("Error while displaying stimulus: %s", e)
+                try:
+                    disp_widget = getattr(self, "disp", None) or getattr(self, "label", None)
+                    if disp_widget is not None:
+                        disp_widget.setText("Error showing stimulus")
+                except Exception:
+                    pass
+
+            # --- Record metadata for this stimulus (so metadata CSV is complete) ---
+            stimdata = {
+                "channels": {},  # reserved
+                "attributes": image.get("attributes", []),
+                "response": self.response,
+                "responsetime": self.responsetime,
+                "name": image.get("name", filepath),
+            }
+            self.alldata.append(stimdata)
+
+            # --- Mark EEG samples as belonging to this stimulus (important!) ---
+            assigned = 0
+            for s in self.eeg_data:
+                if s.get("stimulus_index") is None:
+                    # assign to the currently-displayed stimulus index
+                    s["stimulus_index"] = self.atImage
+                    assigned += 1
+            if assigned:
+                logging.debug("Assigned %d EEG samples to stimulus %d", assigned, self.atImage)
+
+            # Schedule next step: show blank interval after stimulus-duration (self.interval_ms)
+            # We do NOT increment atImage here; we increment when advancing after the interval.
+            if self.atImage < len(self.images):
+                # schedule blank interval after the stimulus display duration
+                if self.interval_ms is None:
+                    # no auto-advance requested
+                    logging.debug("interval_ms is None (untilSpacePressed); not auto-advancing after stimulus.")
+                    return
+
+                logging.debug("Scheduling blank interval in %d ms", self.interval_ms)
+                QtCore.QTimer.singleShot(int(self.interval_ms), self._show_interval)
+
+        except Exception as e:
+            logging.exception("Unexpected error in update_image(): %s", e)
+
+    def _show_interval(self):
+        """Display blank screen for interval_gap_ms, then move to next stimulus."""
+        try:
+            disp_widget = getattr(self, "disp", None) or getattr(self, "label", None)
+            if disp_widget is not None:
+                try:
+                    disp_widget.clear()
+                    # keep background color visible for the interval
+                    if hasattr(self, "_bg_css"):
+                        disp_widget.setStyleSheet(f"background-color: {self._bg_css};")
+                    else:
+                        # best-effort fallback
+                        disp_widget.setStyleSheet("background-color: grey;")
+                except Exception:
+                    pass
+
+            # If there's a gap duration, wait that long then advance; otherwise advance immediately
+            if getattr(self, "interval_gap_ms", 0) and int(self.interval_gap_ms) > 0:
+                logging.debug("Showing blank interval for %d ms", int(self.interval_gap_ms))
+                QtCore.QTimer.singleShot(int(self.interval_gap_ms), self._advance)
+            else:
+                # no gap -> immediately advance
+                self._advance()
+        except Exception as e:
+            logging.exception("Error in _show_interval(): %s", e)
+            # best-effort advance
+            try:
+                self._advance()
             except Exception:
                 pass
 
-        # Record metadata for this stimulus
-        stimdata = {
-            "channels": {},  # reserved
-            "attributes": image.get("attributes", []),
-            "response": self.response,
-            "responsetime": self.responsetime,
-            "name": image.get("name", filepath),
-        }
-        self.alldata.append(stimdata)
+    def _advance(self):
+        """Increment image index and show next image."""
+        try:
+            self.atImage += 1
+            # if we're using the QTimer-based flow elsewhere, we can reuse update_image directly
+            self.update_image()
+        except Exception as e:
+            logging.exception("Error advancing slideshow: %s", e)
 
-        # Mark EEG samples as belonging to this stimulus (first unassigned samples)
-        assigned = 0
-        for s in self.eeg_data:
-            if s.get("stimulus_index") is None:
-                s["stimulus_index"] = self.atImage
-                assigned += 1
-                # don't mark all historical samples if you prefer; here we mark until now
-        if assigned:
-            logging.debug("Assigned %d EEG samples to stimulus %d", assigned, self.atImage)
+    def _show_stimulus(self):
+        """
+        Called by slideshowUi (it schedules this via QTimer.singleShot(0, ...)).
+        Delegate to the existing update_image() implementation which shows the
+        current stimulus and schedules the following interval.
+        """
+        try:
+            # If your update_image expects to display the *current* atImage, ensure
+            # atImage is correct. update_image() in your class already increments atImage.
+            self.update_image()
+        except Exception:
+            logging.exception("_show_stimulus failed")
 
-        self.atImage += 1
 
+    def on_video_finished(self):
+        """Called when VideoPlayer signals finished. Wait interval_ms and then call update_image()"""
+        logging.debug("Video finished signal received.")
+        # optionally add inter-video delay
+        if getattr(self.settings, "untilSpacePressed", False):
+            logging.debug("untilSpacePressed set; not auto-advancing after video.")
+            return
 
+        if self.interval_ms is None:
+            # no interval desired
+            self.update_image()
+            return
+
+        # schedule next image after the same interval
+        try:
+            logging.debug("Scheduling next image after video in %d ms", self.interval_ms)
+            QtCore.QTimer.singleShot(self.interval_ms, self.update_image)
+        except Exception:
+            logging.exception("Failed to schedule update_image after video; calling directly.")
+            self.update_image()
     # -------------------------
     # Quit / cleanup: save metadata + EEG + close cortex session/client
     # -------------------------
     def quitApp(self):
-        """Stop timers, video, save metadata + EEG to CSV, close Cortex session/client."""
-        try:
-            for attr in ["timer", "countdownTimer", "movieSegmentTimer"]:
-                t = getattr(self, attr, None)
-                if t:
-                    t.stop()
-            if hasattr(self, "vp"):
+        """Stop timers/video, save metadata + EEG to CSV with per-channel columns when possible."""
+        import re
+        # stop timers and video
+        for attr in ('timer', 'countdownTimer', 'movieSegmentTimer'):
+            t = getattr(self, attr, None)
+            if t:
                 try:
-                    self.vp.stop()
+                    t.stop()
                 except Exception:
                     pass
-        except Exception:
-            pass
+        if hasattr(self, 'vp'):
+            try:
+                self.vp.stop()
+            except Exception:
+                pass
 
-        # Ensure output directory exists
-        try:
-            os.makedirs(self.outputdir, exist_ok=True)
-        except Exception as e:
-            logging.warning("Could not ensure output directory exists: %s", e)
+        # ensure output directory
+        if not hasattr(self, 'outputdir') or not self.outputdir:
+            self.outputdir = os.path.join(os.getcwd(), 'recordings')
+        os.makedirs(self.outputdir, exist_ok=True)
 
         timestamp = int(time.time())
 
-        # -------------------------
-        # Save metadata CSV
-        # -------------------------
+        # --- Write metadata CSV (stimulus-level info) ---
         meta_file = os.path.join(self.outputdir, f"metadata_{timestamp}.csv")
         try:
-            with open(meta_file, "w", newline="", encoding="utf-8") as f:
+            with open(meta_file, 'w', newline='', encoding='utf-8') as f:
                 writer = csv.DictWriter(
                     f,
-                    fieldnames=["stimulus_index", "name", "attributes", "response", "responsetime"],
+                    fieldnames=['stimulus_index', 'name', 'attributes', 'response', 'responsetime']
                 )
                 writer.writeheader()
                 for idx, stim in enumerate(self.alldata):
-                    writer.writerow(
-                        {
-                            "stimulus_index": idx,
-                            "name": stim.get("name", ""),
-                            "attributes": ";".join(stim.get("attributes", [])) if stim.get("attributes") else "",
-                            "response": stim.get("response", ""),
-                            "responsetime": stim.get("responsetime", 0),
-                        }
-                    )
+                    writer.writerow({
+                        'stimulus_index': idx,
+                        'name': stim.get('name', ''),
+                        'attributes': ";".join(stim.get('attributes', [])) if stim.get('attributes') else '',
+                        'response': stim.get('response', ''),
+                        'responsetime': stim.get('responsetime', '')
+                    })
             logging.info("Metadata saved to %s", meta_file)
         except Exception as e:
-            logging.exception("Failed to save metadata: %s", e)
+            logging.error("Failed to save metadata: %s", e)
 
-        # -------------------------
-        # Save EEG CSV (robust fieldname handling)
-        # -------------------------
-        try:
-            if self.eeg_data:
-                # collect all channel keys from dict samples
-                all_chan_keys = []
-                has_raw_sample = False
-                for s in self.eeg_data:
-                    sample = s.get("sample")
-                    if isinstance(sample, dict):
-                        for k in sample.keys():
-                            if k not in all_chan_keys:
-                                all_chan_keys.append(k)
-                    else:
-                        # mark that we saw at least one non-dict sample -> need raw_sample column
-                        has_raw_sample = True
+        # --- Prepare EEG: normalize all samples and collect keys ---
+        eeg_entries = getattr(self, 'eeg_data', []) or []
+        normalized_list = []  # list of tuples (entry, norm_dict_or_None, raw_str_or_None)
+        seen_keys = []  # preserve order of first-seen keys
+        count_dict = 0
+        count_raw = 0
 
-                # build fieldnames: stimulus_index, time, then channel keys, optionally raw_sample
-                fieldnames = ["stimulus_index", "time"] + all_chan_keys
-                if has_raw_sample:
-                    # include raw_sample column to hold non-dict samples as strings
-                    if "raw_sample" not in fieldnames:
-                        fieldnames.append("raw_sample")
-
-                eeg_file = os.path.join(self.outputdir, f"eeg_{timestamp}.csv")
-                with open(eeg_file, "w", newline="", encoding="utf-8") as f:
-                    writer = csv.DictWriter(f, fieldnames=fieldnames)
-                    writer.writeheader()
-                    for s in self.eeg_data:
-                        row = {"stimulus_index": s.get("stimulus_index", -1), "time": s.get("time", "")}
-                        sample = s.get("sample")
-                        if isinstance(sample, dict):
-                            # only include keys that are in fieldnames (avoid accidental extras)
-                            for k, v in sample.items():
-                                if k in fieldnames:
-                                    row[k] = v
-                                else:
-                                    # if somehow there are extra keys, skip or optionally log
-                                    pass
-                        else:
-                            # store raw sample under raw_sample column (stringified)
-                            if "raw_sample" in fieldnames:
-                                row["raw_sample"] = str(sample)
-                            else:
-                                # fallback: add to time column as a debug string (shouldn't happen)
-                                row["raw_sample"] = str(sample)
-
-                        # Ensure writer doesn't get keys not in fieldnames -> writerow will error otherwise
-                        writer.writerow(row)
-                logging.info("EEG data saved to %s", eeg_file)
+        for ent in eeg_entries:
+            sample = ent.get('sample', None)
+            norm, raw = self.normalize_sample(sample)
+            normalized_list.append((ent, norm, raw))
+            if norm:
+                count_dict += 1
+                for k in norm.keys():
+                    if k not in seen_keys:
+                        seen_keys.append(k)
             else:
-                logging.info("No EEG samples to save.")
+                count_raw += 1
+
+        logging.info("EEG samples: total=%d dict-like=%d raw=%d", len(eeg_entries), count_dict, count_raw)
+
+        if not normalized_list:
+            logging.info("No EEG data to save.")
+            try:
+                self.close()
+            except Exception:
+                pass
+            return
+
+        # sanitize seen_keys to safe column names
+        safe_map = {}
+        safe_keys = []
+        for k in seen_keys:
+            safe = re.sub(r'[^0-9a-zA-Z_]', '_', str(k))
+            base = safe
+            i = 1
+            while safe in safe_keys:
+                safe = f"{base}_{i}"
+                i += 1
+            safe_keys.append(safe)
+            safe_map[k] = safe
+
+        # build CSV header
+        fieldnames = ['stimulus_index', 'time'] + safe_keys
+        if count_raw > 0 and 'raw_sample' not in fieldnames:
+            fieldnames.append('raw_sample')
+
+        eeg_file = os.path.join(self.outputdir, f"eeg_{timestamp}.csv")
+        try:
+            with open(eeg_file, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                for ent, norm, raw in normalized_list:
+                    row = {
+                        'stimulus_index': ent.get('stimulus_index', -1),
+                        'time': ent.get('time', '')
+                    }
+                    if norm:
+                        # fill channel columns
+                        for orig_k, safe_k in safe_map.items():
+                            v = norm.get(orig_k, '')
+                            if isinstance(v, (list, tuple)):
+                                v = ";".join(map(str, v))
+                            row[safe_k] = v
+                        if 'raw_sample' in fieldnames:
+                            row['raw_sample'] = ''
+                    else:
+                        # no dict view => channel columns empty, put raw into raw_sample
+                        for safe_k in safe_keys:
+                            row[safe_k] = ''
+                        row['raw_sample'] = raw if raw is not None else ''
+                    # prune to fieldnames to avoid csv.DictWriter ValueError
+                    pruned = {k: row.get(k, '') for k in fieldnames}
+                    writer.writerow(pruned)
         except Exception as e:
             logging.exception("Failed to save EEG data: %s", e)
 
-        # -------------------------
-        # Stop listener thread / callbacks and close Cortex client as best effort
-        # -------------------------
+        # best-effort close cortex/session
         try:
-            # stop polling thread if present
-            if getattr(self, "_listener_thread", None) and getattr(self, "_listener_thread", None).is_alive():
-                logging.info("Stopping Cortex listener thread...")
-                try:
-                    self._listener_stop.set()
-                    self._listener_thread.join(timeout=1.0)
-                except Exception as e:
-                    logging.debug("Error while joining listener thread: %s", e)
-
-            # close session/client if present
-            client = getattr(self, "client", None) or getattr(self, "cortex", None)
-            if client:
-                try:
-                    logging.info("Closing Cortex session...")
-                    # try a few patterns used by wrappers
-                    if getattr(self, "session_id", None):
+            client = getattr(self, 'client', None) or getattr(self, 'cortex', None)
+            if client is not None:
+                for m in ('update_session', 'close_session', 'close', 'disconnect'):
+                    if hasattr(client, m):
                         try:
-                            if hasattr(client, "update_session"):
-                                client.update_session(self.cortex_token, self.session_id, status="close")
-                            elif hasattr(client, "close_session"):
-                                client.close_session(self.cortex_token, self.session_id)
-                            elif hasattr(client, "updateSession"):
-                                client.updateSession(self.cortex_token, self.session_id, status="close")
-                        except Exception as e:
-                            logging.debug("Session close/update raised: %s", e)
-                    # finally close client
-                    logging.info("Closing Cortex client...")
-                    if hasattr(client, "close"):
-                        try:
-                            client.close()
+                            getattr(client, m)()
                         except Exception:
-                            # some clients may raise on close; ignore
-                            pass
-                    elif hasattr(client, "disconnect"):
-                        try:
-                            client.disconnect()
-                        except Exception:
-                            pass
-                except Exception as e:
-                    logging.warning("Failed to close Cortex client cleanly: %s", e)
+                            logging.debug("Client.%s() raised", m, exc_info=True)
+            logging.info("Cortex resources closed (best-effort).")
         except Exception:
-            pass
+            logging.debug("Error while closing Cortex resources", exc_info=True)
 
         try:
             self.close()
