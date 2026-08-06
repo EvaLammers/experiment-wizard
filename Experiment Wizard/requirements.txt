@@ -1,0 +1,17 @@
+# GUI
+PyQt5>=5.15,<5.16
+
+# Environment variables (.env)
+python-dotenv>=1.0
+
+# WebSocket communication with Emotiv Cortex
+websocket-client>=1.8
+
+# VLC backend (recommended replacement for QMediaPlayer)
+python-vlc>=3.0
+
+# Image handling (optional, but commonly used alongside Qt)
+Pillow>=10.0
+
+# Packaging (optional, only needed when creating an executable)
+pyinstaller>=6.0
