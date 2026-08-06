@@ -7,10 +7,14 @@ from PyQt5 import QtCore, QtGui, QtWidgets, QtMultimedia, QtMultimediaWidgets
 from cortex import CortexClient
 from gui import slideshowUi  # your UI class
 import datetime
+import vlc
+
 from settings import Settings
 from dotenv import load_dotenv, find_dotenv
 
 logging.basicConfig(level=logging.DEBUG, format="%(asctime)s %(levelname)s: %(message)s")
+
+
 
 
 class VideoPlayer(QtWidgets.QWidget):
@@ -18,30 +22,53 @@ class VideoPlayer(QtWidgets.QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.player = QtMultimedia.QMediaPlayer(None, QtMultimedia.QMediaPlayer.VideoSurface)
-        self.video_widget = QtMultimediaWidgets.QVideoWidget()
+
+        self.instance = vlc.Instance()
+        self.media_player = self.instance.media_player_new()
+
+        self.setAttribute(QtCore.Qt.WA_OpaquePaintEvent)
+        self.setAttribute(QtCore.Qt.WA_NoSystemBackground)
+
         layout = QtWidgets.QVBoxLayout()
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.video_widget)
         self.setLayout(layout)
-        self.player.setVideoOutput(self.video_widget)
-        self.player.mediaStatusChanged.connect(self._check_finished)
+
+        # We use this widget itself as the video surface
+        self.winId()  # ensure it has a window ID
+
+        if os.name == "nt":  # Windows
+            self.media_player.set_hwnd(int(self.winId()))
+        else:
+            self.media_player.set_xwindow(int(self.winId()))
+
+        # Hook end-of-media event
+        events = self.media_player.event_manager()
+        events.event_attach(
+            vlc.EventType.MediaPlayerEndReached,
+            self._on_finished
+        )
 
     def play(self, filepath):
-        url = QtCore.QUrl.fromLocalFile(filepath)
-        media = QtMultimedia.QMediaContent(url)
-        self.player.setMedia(media)
-        self.player.play()
-        self.showFullScreen()
+        media = self.instance.media_new(filepath)
+        self.media_player.set_media(media)
+        self.media_player.play()
+        self.show()
 
     def stop(self):
-        self.player.stop()
+        self.media_player.stop()
         self.hide()
 
-    def _check_finished(self, status):
-        if status == QtMultimedia.QMediaPlayer.EndOfMedia:
-            self.finished.emit()
-            self.hide()
+    def _on_finished(self, event):
+        # Emit Qt signal from main thread safely
+        QtCore.QMetaObject.invokeMethod(
+            self,
+            "_emit_finished",
+            QtCore.Qt.QueuedConnection
+        )
+
+    @QtCore.pyqtSlot()
+    def _emit_finished(self):
+        self.finished.emit()
 
 class slideshow(QtWidgets.QDialog):
     # keep these — used by entityAdder file dialog filter
@@ -618,6 +645,7 @@ class slideshow(QtWidgets.QDialog):
             logging.debug("Slideshow: showing %s (index %d/%d)", filepath, self.atImage, len(self.images))
 
             # Display the stimulus (image or video)
+            # Display the stimulus (image or video)
             try:
                 if filepath.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".gif")):
                     pixmap = QtGui.QPixmap(filepath)
@@ -633,25 +661,32 @@ class slideshow(QtWidgets.QDialog):
                         if disp_widget is not None:
                             disp_widget.setPixmap(scaled)
                         self.displaytime = time.perf_counter()
+
                 elif filepath.lower().endswith((".mp4", ".avi", ".mov", ".mkv")):
-                    logging.debug("Slideshow: sending file to VideoPlayer: %s", filepath)
-                    try:
-                        self.vp.play(filepath)
-                    except Exception:
-                        logging.exception("VideoPlayer.play failed for %s", filepath)
+                    logging.debug("Slideshow: playing video: %s", filepath)
+
+                    disp_widget = getattr(self, "disp", None) or getattr(self, "label", None)
+                    if disp_widget is not None:
+                        disp_widget.hide()
+
+                    # Make video widget fill the dialog
+                    self.vp.setParent(self)
+                    self.vp.setGeometry(self.rect())
+                    self.vp.show()
+
+                    self.vp.play(filepath)
+
                 else:
                     logging.warning("Unsupported file type for slideshow: %s", filepath)
                     disp_widget = getattr(self, "disp", None) or getattr(self, "label", None)
                     if disp_widget is not None:
                         disp_widget.setText("Unsupported file:\n" + os.path.basename(filepath))
-            except Exception as e:
-                logging.exception("Error while displaying stimulus: %s", e)
-                try:
-                    disp_widget = getattr(self, "disp", None) or getattr(self, "label", None)
-                    if disp_widget is not None:
-                        disp_widget.setText("Error showing stimulus")
-                except Exception:
-                    pass
+
+            except Exception:
+                logging.exception("Error while displaying stimulus: %s", filepath)
+                disp_widget = getattr(self, "disp", None) or getattr(self, "label", None)
+                if disp_widget is not None:
+                    disp_widget.setText("Error showing stimulus")
 
             # --- Record metadata for this stimulus (so metadata CSV is complete) ---
             stimdata = {
@@ -743,25 +778,41 @@ class slideshow(QtWidgets.QDialog):
 
 
     def on_video_finished(self):
-        """Called when VideoPlayer signals finished. Wait interval_ms and then call update_image()"""
+        """Called when VideoPlayer signals finished. Restore UI and advance."""
+
         logging.debug("Video finished signal received.")
-        # optionally add inter-video delay
+
+        # --- Restore the image display widget ---
+        disp_widget = getattr(self, "disp", None) or getattr(self, "label", None)
+        if disp_widget is not None:
+            disp_widget.show()
+
+        # Hide the video player
+        try:
+            self.vp.hide()
+        except Exception:
+            pass
+
+        # --- Handle advance logic ---
+
+        # If untilSpacePressed → do nothing
         if getattr(self.settings, "untilSpacePressed", False):
             logging.debug("untilSpacePressed set; not auto-advancing after video.")
             return
 
         if self.interval_ms is None:
-            # no interval desired
-            self.update_image()
+            # no interval delay
+            self._advance()
             return
 
-        # schedule next image after the same interval
+        # Schedule next stimulus after interval_ms
         try:
-            logging.debug("Scheduling next image after video in %d ms", self.interval_ms)
-            QtCore.QTimer.singleShot(self.interval_ms, self.update_image)
+            logging.debug("Scheduling next stimulus after video in %d ms", self.interval_ms)
+            QtCore.QTimer.singleShot(self.interval_ms, self._advance)
         except Exception:
-            logging.exception("Failed to schedule update_image after video; calling directly.")
-            self.update_image()
+            logging.exception("Failed to schedule advance after video; advancing directly.")
+            self._advance()
+
     # -------------------------
     # Quit / cleanup: save metadata + EEG + close cortex session/client
     # -------------------------
